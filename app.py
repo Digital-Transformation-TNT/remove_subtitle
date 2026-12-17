@@ -371,6 +371,7 @@ class LoginWorker(QThread):
                 self.session_path,
                 should_finish=self._finish.is_set,
                 log=lambda m: self.sig_log.emit(str(m)),
+                reset_finish=self._finish.clear,
             )
             self.sig_done.emit(bool(ok))
         except Exception as e:
@@ -807,15 +808,16 @@ class MainWindow(QMainWindow):
 
     def finish_login(self):
         if self.login_worker:
+            # KHÔNG khoá nút: nếu tool thấy chưa đăng nhập xong sẽ nhờ bấm lại.
+            # Nút tự khoá khi lưu xong (on_login_done).
             self.login_worker.confirm_finish()
-            self.btn_login_done.setEnabled(False)
-            self.append_log("Đang lưu phiên…")
+            self.append_log("Đang kiểm tra đăng nhập & lưu phiên…")
 
     def on_login_done(self, ok):
         self.btn_login.setEnabled(True)
         self.btn_login_done.setEnabled(False)
         self._update_session_label()
-        self.append_log("Đã lưu phiên đăng nhập." if ok else "Không lưu được phiên (thử lại).")
+        self.append_log("Đã lưu phiên đăng nhập." if ok else "Chưa lưu phiên (thử đăng nhập lại).")
 
     # ----- lấy proxy free -----
     def fetch_proxies(self):

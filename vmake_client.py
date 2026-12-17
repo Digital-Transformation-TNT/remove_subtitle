@@ -15,6 +15,7 @@ nút trên cửa sổ trình duyệt. Chế độ "auto" cố bấm hộ (thử 
 Nếu site đổi giao diện, chỉnh các hằng bên dưới.
 """
 
+import json
 import os
 import re
 import sys
@@ -787,13 +788,71 @@ def _process_one(page, src, dst, mode, removal_type, log, timeout, should_stop, 
         download.save_as(dst)
 
 
-def open_login(session_path, should_finish, log=print):
+# Nút "Log in / Sign in" còn hiện ở THANH TRÊN = CHƯA đăng nhập. Đăng nhập xong
+# vmake thay nó bằng ảnh đại diện. Chỉ xét phần đầu trang (top < 200px) và chữ
+# NGẮN, khớp NGUYÊN CẢ CÂU, để không dính chữ "log in" nằm trong đoạn văn/quảng cáo.
+_JS_HEADER_LOGIN_BUTTON = r"""() => {
+  const rx = /^(log\s*in|sign\s*in|login|sign\s*up|đăng\s*nhập|đăng\s*ký)$/i;
+  for (const e of document.querySelectorAll('button, a, [role="button"]')) {
+    const t = (e.innerText || '').trim();
+    if (!t || t.length > 20 || !rx.test(t)) continue;
+    const r = e.getBoundingClientRect();
+    const st = getComputedStyle(e);
+    if (r.width < 1 || r.height < 1 || r.top > 200) continue;
+    if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') continue;
+    return t;
+  }
+  return '';
+}"""
+
+# Tên cookie/localStorage của vmake trông giống dữ liệu đăng nhập. Chỉ dùng khi
+# tab đã đóng (không còn trang để nhìn nút) — để không lưu đè phiên RỖNG.
+_AUTH_KEY_RX = re.compile(r"token|auth|session|user|uid|account|login|ticket|passport|sid", re.I)
+
+
+def _header_login_button(page):
+    """Chữ của nút đăng nhập đang hiện ở thanh trên ('' nếu không thấy/không đọc được)."""
+    try:
+        return page.evaluate(_JS_HEADER_LOGIN_BUTTON) or ""
+    except Exception:
+        return ""
+
+
+def _has_auth_data(state):
+    """storage_state có cookie/localStorage của vmake trông như dữ liệu đăng nhập?"""
+    for c in state.get("cookies", []):
+        if "vmake" in c.get("domain", "") and _AUTH_KEY_RX.search(c.get("name", "")):
+            return True
+    for o in state.get("origins", []):
+        if "vmake" in o.get("origin", ""):
+            for it in o.get("localStorage", []):
+                if _AUTH_KEY_RX.search(it.get("name", "")):
+                    return True
+    return False
+
+
+def _write_session(state, session_path):
+    """Ghi phiên kiểu 'ghi tạm rồi thay' -> không bao giờ để lại file hỏng nửa chừng."""
+    os.makedirs(os.path.dirname(session_path), exist_ok=True)
+    tmp = session_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, session_path)
+
+
+def open_login(session_path, should_finish, log=print, reset_finish=None):
     """
     Mở trình duyệt cho người dùng TỰ đăng nhập vmake, rồi LƯU session ra
     `session_path` để các lần sau khỏi đăng nhập lại.
 
     should_finish(): hàm trả True khi người dùng bấm 'Tôi đã đăng nhập xong'.
+    reset_finish(): xoá cờ đó để chờ người dùng bấm LẠI (khi chưa thấy đăng nhập).
     Trả về True nếu lưu được session.
+
+    KHÔNG lưu phiên khi trang vẫn còn nút "Log in" (bấm 'xong' quá sớm / Google
+    chặn đăng nhập) — trước đây lưu luôn phiên RỖNG mà app vẫn báo "Đã có phiên ✓",
+    lần chạy sau vmake bắt đăng nhập lại. Bấm 'xong' lần 2 thì vẫn lưu (phòng khi
+    vmake đổi giao diện làm kiểm tra nhầm).
     """
     _use_bundled_browsers()
     try:
@@ -811,13 +870,32 @@ def open_login(session_path, should_finish, log=print):
             page.goto(UPLOAD_URL, wait_until="domcontentloaded")
             log("Hãy ĐĂNG NHẬP trên cửa sổ trình duyệt vừa mở (nút tài khoản góc phải).")
             log("Xong rồi bấm nút 'Tôi đã đăng nhập xong' trong app để lưu phiên.")
-            # Chờ tới khi người dùng xác nhận đã đăng nhập (hoặc đóng cửa sổ).
-            while not should_finish():
+            warned = False
+            while True:
+                # Chờ tới khi người dùng xác nhận đã đăng nhập (hoặc đóng tab).
+                while not should_finish():
+                    if page.is_closed():
+                        break
+                    page.wait_for_timeout(300)
+                state = context.storage_state()
                 if page.is_closed():
+                    # Không còn trang để nhìn nút -> dựa vào cookie; không có thì
+                    # GIỮ NGUYÊN phiên cũ thay vì ghi đè bằng phiên rỗng.
+                    if not _has_auth_data(state):
+                        log("Tab vmake đã đóng mà CHƯA thấy đăng nhập — KHÔNG lưu phiên "
+                            "(giữ phiên cũ nếu có). Bấm 'Đăng nhập vmake & lưu phiên' để làm lại.")
+                        return False
                     break
-                page.wait_for_timeout(300)
-            os.makedirs(os.path.dirname(session_path), exist_ok=True)
-            context.storage_state(path=session_path)
+                btn = _header_login_button(page)
+                if not btn or warned or reset_finish is None:
+                    if btn:
+                        log(f"Vẫn thấy nút “{btn}” nhưng anh/chị xác nhận lần 2 — vẫn lưu phiên.")
+                    break
+                warned = True
+                log(f"CHƯA đăng nhập xong — trang vmake vẫn còn nút “{btn}”. Hãy đăng nhập "
+                    "tới khi thấy ẢNH ĐẠI DIỆN ở góc phải rồi bấm lại 'Tôi đã đăng nhập xong'.")
+                reset_finish()
+            _write_session(state, session_path)
             log(f"Đã lưu phiên đăng nhập: {session_path}")
             return True
         finally:
@@ -1622,6 +1700,12 @@ def process_videos(jobs, mode="auto", headless=False, per_video_timeout=300,
             _wait_dom_ready(page)
             _dismiss_overlays(page, log)
             page.wait_for_timeout(1500)
+            if session_path and os.path.exists(session_path):
+                btn = _header_login_button(page)
+                if btn:
+                    log(f"CẢNH BÁO: đã nạp phiên nhưng vmake vẫn hiện nút “{btn}” — phiên "
+                        "có thể đã hết hạn/chưa đăng nhập. Nếu bị chặn, bấm 'Đăng nhập "
+                        "vmake & lưu phiên' để đăng nhập lại.")
             # Phiên đăng nhập khôi phục task cũ khá TRỄ (có cái hiện sau cả chục
             # giây) -> dọn 1 lần là chưa chắc sạch: card cũ lò dò hiện sau đó sẽ
             # bị đếm nhầm thành "card mới" lúc xác nhận upload. Dọn tới khi ĐỨNG YÊN,
