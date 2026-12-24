@@ -353,52 +353,148 @@ def _dismiss_overlays(page, log):
             pass
 
 
-# Popup QUẢNG CÁO của vmake (ant-design modal, vd banner "Halloween" chỉ có ảnh + nút
-# "Upgrade") tự bật lên giữa chừng và CHE cả trang -> mọi cú bấm Download/xoá card bị
-# chặn ("ant-modal-wrap … intercepts pointer events") -> 0 đoạn tải về được.
-_JS_VISIBLE_MODALS = """() => [...document.querySelectorAll('.ant-modal-wrap')]
-  .filter(w => w.offsetParent !== null || getComputedStyle(w).display !== 'none')
-  .filter(w => { const r = w.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
-  .length"""
-_JS_HIDE_MODALS = """() => {
-  for (const w of document.querySelectorAll('.ant-modal-wrap')) {
-    const root = w.closest('.ant-modal-root') || w;
-    root.style.setProperty('display', 'none', 'important');
+# Popup QUẢNG CÁO / MỜI MUA GÓI của vmake tự bật lên giữa chừng và CHE cả trang ->
+# mọi cú bấm Download/xoá card bị chặn ("… intercepts pointer events") -> 0 đoạn tải
+# về được. Đã gặp: ant-modal (banner Halloween/Black Friday) và popup bảng giá
+# "Plus / Pro / Max – Subscribe Now" (12/2026). Nhận diện theo ĐẶC ĐIỂM chứ không
+# theo tên class (vmake đổi giao diện liên tục):
+#   - ant-modal đang hiện: luôn coi là popup che (như trước);
+#   - khung modal/dialog/popup khác: phải NỔI (position fixed), to (>=30% màn hình),
+#     đang nằm TRÊN CÙNG ở giữa khung, và có chữ kiểu bán hàng (subscribe, upgrade,
+#     $9.99, /mo, offer…) -> KHÔNG đụng hộp thoại chức năng (vd xác nhận xoá).
+# Đánh dấu bằng data-tnt-promo để Python bấm nút × / ẩn đúng cái đó.
+_JS_MARK_PROMO_MODALS = r"""() => {
+  const vw = innerWidth, vh = innerHeight;
+  const RX = /subscribe|upgrade|pricing|\bplans?\b|\boffer\b|discount|\bsale\b|trial|credits|\/\s?mo\b|\$\s?\d/i;
+  const vis = e => { const s = getComputedStyle(e);
+    return s.display !== 'none' && s.visibility !== 'hidden' && +s.opacity !== 0; };
+  document.querySelectorAll('[data-tnt-promo]').forEach(e => e.removeAttribute('data-tnt-promo'));
+  document.querySelectorAll('[data-tnt-promo-root]').forEach(e => e.removeAttribute('data-tnt-promo-root'));
+  const SEL = '.ant-modal-wrap, [role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="dialog" i], [class*="popup" i]';
+  const out = [], roots = new Set();
+  for (const el of document.querySelectorAll(SEL)) {
+    if (el.closest('header, nav') || !vis(el)) continue;
+    // Khung CHỨA card/ô upload = bố cục trang chính, không phải popup.
+    if (!el.closest('.ant-modal-wrap') &&
+        (el.closest('div[class*="task-card--"]') ||
+         el.querySelector('div[class*="task-card--"], input[type="file"]'))) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < vw * 0.3 || r.height < vh * 0.3) continue;
+    let root = null;
+    for (let f = el; f && f !== document.body; f = f.parentElement)
+      if (getComputedStyle(f).position === 'fixed') root = f;   // tổ tiên fixed NGOÀI CÙNG
+    if (!root || roots.has(root)) continue;
+    const ant = !!el.closest('.ant-modal-wrap');
+    if (!ant) {
+      const txt = (el.innerText || '').replace(/\s+/g, ' ');
+      if (!RX.test(txt)) continue;
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (!top || !root.contains(top)) continue;               // bị cái khác đè -> không phải popup nổi
+      // Tìm khung hộp NHỎ NHẤT còn >=30% màn hình bên trong (để dò nút × ở góc).
+      let box = el;
+      for (const c of el.querySelectorAll(SEL)) {
+        const cr = c.getBoundingClientRect();
+        if (cr.width >= vw * 0.3 && cr.height >= vh * 0.3 && cr.width * cr.height <
+            box.getBoundingClientRect().width * box.getBoundingClientRect().height) box = c;
+      }
+      el.setAttribute('data-tnt-promo', 'box');
+      box.setAttribute('data-tnt-promo', 'box');
+    }
+    roots.add(root);
+    // Giữ app an toàn: chỉ ẩn cả root khi nó KHÔNG chứa card/ô upload của trang chính.
+    const safe = !root.querySelector('div[class*="task-card--"], input[type="file"]');
+    root.setAttribute('data-tnt-promo-root', safe ? 'safe' : 'unsafe');
+    out.push({ant, text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60)});
+  }
+  return out;
+}"""
+
+# Toạ độ nút × của popup đã đánh dấu: ưu tiên phần tử có class/aria "close"; không có
+# thì nút CHỈ CÓ ICON (không chữ, nhỏ) nằm ở GÓC TRÊN-PHẢI của khung hộp.
+_JS_PROMO_CLOSE_POINTS = r"""() => {
+  const pts = [];
+  const vis = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+    return r.width > 4 && r.height > 4 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const center = e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  for (const root of document.querySelectorAll('[data-tnt-promo-root]')) {
+    let best = [...root.querySelectorAll('.ant-modal-close, [class*="close" i], [aria-label*="close" i]')]
+      .filter(e => vis(e) && e.getBoundingClientRect().width <= 80 && !(e.innerText || '').trim().match(/\w{3,}/));
+    if (!best.length) {
+      const boxes = [...root.querySelectorAll('[data-tnt-promo="box"]')];
+      if (root.matches('[data-tnt-promo="box"]')) boxes.push(root);
+      for (const b of boxes) {
+        const br = b.getBoundingClientRect();
+        const icons = [...b.querySelectorAll('button, [role="button"], svg, span, div, i')].filter(e => {
+          if (!vis(e)) return false;
+          const r = e.getBoundingClientRect();
+          if (r.width > 64 || r.height > 64) return false;
+          const t = (e.innerText || '').trim();
+          if (t && !/^[×✕✖xX]$/.test(t)) return false;
+          const [cx, cy] = center(e);
+          return br.right - cx < 120 && cy - br.top < 120 && cx > br.left + br.width / 2;
+        });
+        // góc trên-phải nhất
+        icons.sort((a, c) => (center(c)[0] - center(c)[1]) - (center(a)[0] - center(a)[1]));
+        if (icons.length) { best = [icons[0]]; break; }
+      }
+    }
+    if (best.length) pts.push(center(best[0]));
+  }
+  return pts;
+}"""
+
+_JS_HIDE_PROMO_MODALS = r"""() => {
+  for (const root of document.querySelectorAll('[data-tnt-promo-root]')) {
+    const ant = root.closest('.ant-modal-root') || root.querySelector('.ant-modal-wrap');
+    if (ant) {
+      (root.closest('.ant-modal-root') || root).style.setProperty('display', 'none', 'important');
+      continue;
+    }
+    if (root.getAttribute('data-tnt-promo-root') === 'safe')
+      root.style.setProperty('display', 'none', 'important');
+    else
+      root.querySelectorAll('[data-tnt-promo]').forEach(
+        e => e.style.setProperty('display', 'none', 'important'));
   }
   for (const m of document.querySelectorAll('.ant-modal-mask'))
     m.style.setProperty('display', 'none', 'important');
 }"""
 
 
+def _promo_modals(page):
+    try:
+        return page.evaluate(_JS_MARK_PROMO_MODALS) or []
+    except Exception:
+        return []
+
+
 def _close_blocking_modals(page, log):
     """
-    Đóng mọi popup ant-modal đang che trang: bấm nút × -> Esc -> cùng lắm ẨN bằng JS.
-    Chỉ gọi GIỮA các thao tác (không gọi lúc đang xoá card) để khỏi đóng nhầm hộp
-    xác nhận. Trả về True nếu đã đóng được ít nhất 1 popup.
+    Đóng mọi popup quảng cáo/mời mua gói đang che trang: bấm nút × -> Esc -> cùng
+    lắm ẨN bằng JS. Chỉ gọi GIỮA các thao tác (không gọi lúc đang xoá card) để khỏi
+    đóng nhầm hộp xác nhận. Trả về True nếu đã đóng được ít nhất 1 popup.
     """
-    try:
-        if not page.evaluate(_JS_VISIBLE_MODALS):
-            return False
-    except Exception:
+    found = _promo_modals(page)
+    if not found:
         return False
-    try:
-        txt = " ".join((page.locator(".ant-modal-wrap").first.inner_text() or "").split())
-    except Exception:
-        txt = ""
+    txt = found[0].get("text") or ""
     for how in ("x", "esc", "js"):
         try:
             if how == "x":
-                btn = page.locator(".ant-modal-wrap .ant-modal-close").first
-                if btn.count() == 0:
+                pts = page.evaluate(_JS_PROMO_CLOSE_POINTS) or []
+                if not pts:
                     continue
-                btn.click(timeout=1500)
+                for x, y in pts:
+                    page.mouse.click(x, y)
+                    page.wait_for_timeout(150)
             elif how == "esc":
                 page.keyboard.press("Escape")
             else:
-                page.evaluate(_JS_HIDE_MODALS)
-            page.wait_for_timeout(300)
-            if not page.evaluate(_JS_VISIBLE_MODALS):
-                log(f"  Đã đóng popup che trang của vmake{f' (“{txt[:60]}”)' if txt else ''}.")
+                page.evaluate(_JS_HIDE_PROMO_MODALS)
+            page.wait_for_timeout(400)
+            if not _promo_modals(page):
+                log(f"  Đã đóng popup che trang của vmake{f' (“{txt}”)' if txt else ''}"
+                    f"{' [ẩn bằng JS]' if how == 'js' else ''}.")
                 return True
         except Exception:
             continue
@@ -1344,6 +1440,16 @@ def _dismiss_login_wall(page, log):
             continue
 
 
+def _try_download(page, btn, log, timeout_ms):
+    """Bấm nút tải, chờ file. Trả về (download, None) hoặc (None, lỗi)."""
+    try:
+        with page.expect_download(timeout=timeout_ms) as dl:
+            _click_through(page, btn, log)
+        return dl.value, None
+    except Exception as e:
+        return None, e
+
+
 def _download_card(page, card, dst, log, timeout_ms=45000):
     """
     Tải bản preview của ĐÚNG card này về dst. Trả về tên file gốc vmake gợi ý.
@@ -1357,10 +1463,12 @@ def _download_card(page, card, dst, log, timeout_ms=45000):
         raise RuntimeError("card chưa có nút Download preview")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     _close_blocking_modals(page, log)
-    try:
-        with page.expect_download(timeout=timeout_ms) as dl:
-            _click_through(page, btn, log)
-    except Exception:
+    download, err = _try_download(page, btn, log, timeout_ms)
+    if download is None and _close_blocking_modals(page, log):
+        # Popup mời mua gói bật lên ĐÚNG lúc bấm -> đã đóng, thử tải lại 1 lần.
+        # KHÔNG coi ngay là "vmake chặn, cần đăng nhập" (popup có chữ Subscribe/Upgrade).
+        download, err = _try_download(page, btn, log, timeout_ms)
+    if download is None:
         wall = _login_wall_text(page)
         if wall:
             _dismiss_login_wall(page, log)
@@ -1371,8 +1479,7 @@ def _download_card(page, card, dst, log, timeout_ms=45000):
                 "đoạn còn thiếu."
             )
         _save_debug(page, os.path.basename(dst), log)
-        raise
-    download = dl.value
+        raise err
     download.save_as(dst)
     try:
         return download.suggested_filename or ""
