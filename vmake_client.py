@@ -86,6 +86,11 @@ USER_AGENT = (
 )
 
 
+class VmakeBlocked(LoginRequired):
+    """Bấm Apply mà vmake cứ bật popup mời mua gói, kể cả khi chỉ chạy 1 video."""
+
+
+
 def _build_launch_args(headless):
     """
     Cờ Chromium. `headless=True` ở đây nghĩa là CHẠY ẨN kiểu 'new headless'
@@ -1252,40 +1257,101 @@ def _find_apply_button(page, card):
     return None
 
 
+def _card_has_apply(card):
+    """Card còn nút Apply đang hiện = CHƯA bắt đầu xử lý."""
+    try:
+        ap = card.get_by_role("button", name=re.compile(r"\bApply\b", re.I))
+        if ap.count() == 0:
+            ap = card.get_by_text(re.compile(r"^\s*Apply\s*$", re.I))
+        return any(_is_visible(ap.nth(i)) for i in range(ap.count()))
+    except Exception:
+        return False
+
+
+def _card_is_processing(card):
+    try:
+        t = card.inner_text() or ""
+    except Exception:
+        return False
+    return bool(re.search(r"process|\d{1,3}\s*%", t, re.I)) and not _card_has_apply(card)
+
+
+def _confirm_started(page, card, btn, log, max_clicks=3):
+    """
+    Sau khi bấm Apply: chờ card CHẠY THẬT (nút Apply biến mất). vmake (12/2026) bật
+    popup mời mua gói lúc bấm Apply -> đóng popup rồi bấm Apply LẠI (giống người
+    dùng làm tay: tắt popup 1 lần là chạy). Trả về:
+      "applied" — card đã chạy;  "blocked" — bấm mấy lần popup vẫn bật, card không
+      chạy (vmake giới hạn số video song song / hết lượt);  "unknown" — không rõ.
+    """
+    clicks, popups = 1, 0
+    for _ in range(24):                     # ~12s
+        page.wait_for_timeout(500)
+        if _close_blocking_modals(page, log):
+            popups += 1
+            page.wait_for_timeout(500)
+        if not _card_has_apply(card):
+            return "applied"
+        if popups and clicks < max_clicks:
+            try:
+                b = _find_apply_button(page, card) or btn
+                _click_through(page, b, log)
+                clicks += 1
+                log(f"  Đã tắt popup — bấm lại Apply (lần {clicks}).")
+            except Exception:
+                pass
+    if popups >= 2 or (popups and clicks >= max_clicks):
+        return "blocked"
+    return "unknown"
+
+
 def _apply_type_in_card(page, card, removal_type, log):
     """
-    Loại ≠ Smart: chọn thẻ loại TRONG card rồi bấm 'Apply' để BẮT ĐẦU xử lý.
-    Trả về True nếu đã bấm được Apply.
+    Chọn thẻ loại TRONG card rồi bấm 'Apply' để BẮT ĐẦU xử lý. Trả về:
+      "applied" / "started" (card tự chạy, không cần Apply) — OK;
+      "blocked" — vmake bật popup mời mua gói mỗi lần Apply, card không chạy;
+      False — không bấm được Apply.
+
+    Từ 12/2026 loại Smart cũng PHẢI bấm Apply (trước đây vmake tự chạy ngay khi up).
+    Khớp NGUYÊN tên loại (anchored) để 'Smart' không dính 'Smart pro' (trả phí).
 
     Nút 'Apply' render SAU khi chọn loại và đôi khi TRỄ (nhất là lúc chạy nhiều
     card song song, ~4.8s như cũ là không đủ -> card nằm im tới timeout). Vì vậy
     chờ RỘNG TAY (~24s) và CHỌN LẠI loại 1 lần ở giữa (phòng cú click loại đầu
     không ăn nên Apply không hiện).
     """
+    is_smart = str(removal_type).strip().lower() == "smart"
+
     def _select_type():
         pat = re.compile(rf"^\s*{re.escape(removal_type)}\s*$", re.I)
         try:
             t = card.get_by_text(pat).first
             t.wait_for(state="visible", timeout=8000)
-            t.click(timeout=4000)
+            _click_through(page, t, log)
             log(f"  Chọn loại '{removal_type}' trong card.")
             return True
         except Exception:
             log(f"  (Không thấy thẻ '{removal_type}' trong card — bỏ qua)")
             return False
 
+    _close_blocking_modals(page, log)
     _select_type()
     page.wait_for_timeout(500)
     reselected = False
     for i in range(30):                     # 30 * 0.8s ≈ 24s
+        _close_blocking_modals(page, log)
         btn = _find_apply_button(page, card)
         if btn is not None:
             try:
-                btn.click(timeout=4000)
+                _click_through(page, btn, log)
                 log("  Đã bấm Apply.")
-                return True
             except Exception:
-                pass
+                btn = None
+            if btn is not None:
+                st = _confirm_started(page, card, btn, log)
+                return "applied" if st == "unknown" else st
+        if is_smart and _card_is_processing(card):
+            return "started"                # vmake kiểu cũ: Smart tự chạy, không có Apply
         if i == 12 and not reselected:      # ~10s vẫn chưa thấy -> chọn lại loại
             reselected = True
             _select_type()
@@ -1630,8 +1696,8 @@ def _run_batch(page, pending, removal_type, batch_size,
     Vì đối chiếu theo TÊN nên ghép nối không sai thứ tự. Trả về số đoạn xong.
     """
     import random
-    is_smart = str(removal_type).strip().lower() == "smart"
     MAX_ATTEMPTS = 3
+    cap = batch_size   # số video chạy song song; tự GIẢM nếu vmake chặn (popup khi Apply)
     attempts = {}
     in_flight = {}   # name -> {"src","dst","t0"}
     failed = []      # đoạn lỗi quá số lần -> BỎ QUA (không dừng cả mẻ)
@@ -1641,7 +1707,7 @@ def _run_batch(page, pending, removal_type, batch_size,
     while (pending or in_flight) and not should_stop():
         _close_blocking_modals(page, log)   # popup quảng cáo bật giữa chừng che cả trang
         # 1) Up bù cho đủ batch_size.
-        while len(in_flight) < batch_size and pending and not should_stop():
+        while len(in_flight) < cap and pending and not should_stop():
             src, dst = pending.pop(0)
             name = os.path.basename(src)
             try:
@@ -1664,16 +1730,38 @@ def _run_batch(page, pending, removal_type, batch_size,
                 # card thừa gây quá tải. Nếu card không chạy được sẽ được nhánh
                 # "quá lâu" xoá + xử lý lại SẠCH (không chồng card).
                 in_flight[name] = {"src": src, "dst": dst, "t0": time.time()}
-                log(f"  [+] Up '{name}' — đang xử lý {len(in_flight)}/{batch_size}")
-                if not is_smart:
-                    # Loại ≠ Smart: PHẢI chờ card render XONG control rồi mới chọn loại
+                log(f"  [+] Up '{name}' — đang xử lý {len(in_flight)}/{cap}")
+                if True:   # MỌI loại (kể cả Smart, từ 12/2026) đều phải chọn loại + Apply
+                    # PHẢI chờ card render XONG control rồi mới chọn loại
                     # + Apply. Dấu hiệu card đã render xong = nhãn TÊN hiện (cùng lúc
                     # với thẻ loại + nút Apply). BỎ bước chờ này (tối ưu tốc độ trước
                     # đây) khiến apply chạy khi card CHƯA có thẻ Subtitle/Apply ->
                     # "Không thấy thẻ Subtitle" -> hỏng cả mẻ. Giữ lại _wait_task_card.
                     card = _wait_task_card(page, name, timeout=90)
                     if card is not None:
-                        if not _apply_type_in_card(page, card, removal_type, log):
+                        st = _apply_type_in_card(page, card, removal_type, log)
+                        if st == "blocked":
+                            # vmake bật popup mời mua gói mỗi lần Apply -> thường do
+                            # chạy SONG SONG quá số video tài khoản free cho phép.
+                            c = _leaf_card_by_name(page, name) or card
+                            try:
+                                _delete_card(page, c, log, name=name)
+                            except Exception:
+                                pass
+                            del in_flight[name]
+                            pending.insert(0, (src, dst))   # không tính là 1 lần lỗi
+                            if not in_flight:
+                                raise VmakeBlocked(
+                                    "vmake cứ hiện popup mời mua gói mỗi lần bấm Apply, kể cả "
+                                    "khi chỉ chạy 1 video — có thể tài khoản đã HẾT LƯỢT FREE "
+                                    "hôm nay. Thử lại sau, hoặc đăng nhập tài khoản khác. Các "
+                                    "đoạn đã tải xong được giữ, lần sau chỉ chạy tiếp đoạn thiếu."
+                                )
+                            cap = len(in_flight)
+                            log(f"  vmake chặn chạy thêm video song song (popup mua gói khi Apply) "
+                                f"— giảm còn {cap} video cùng lúc, '{name}' chờ chạy sau.")
+                            break
+                        if not st:
                             # KHÔNG bấm được Apply -> card sẽ NẰM IM tới hết timeout
                             # (lãng phí vài phút). Card chưa chạy nên XOÁ + xử lý lại
                             # NGAY cho nhanh, thay vì chờ nhánh "quá lâu".
@@ -1693,6 +1781,8 @@ def _run_batch(page, pending, removal_type, batch_size,
                             break
                     else:
                         log(f"  (chưa thấy nhãn '{name}' để chọn loại — chờ xử lý, làm lại nếu quá lâu)")
+            except LoginRequired:
+                raise
             except Exception as e:
                 if name in in_flight:
                     # Card ĐÃ lên & đang track; lỗi chỉ ở bước chọn loại/Apply. TUYỆT
