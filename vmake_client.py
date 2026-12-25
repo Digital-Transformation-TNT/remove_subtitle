@@ -86,6 +86,11 @@ USER_AGENT = (
 )
 
 
+class VmakeBlocked(LoginRequired):
+    """Bấm Apply mà vmake cứ bật popup mời mua gói, kể cả khi chỉ chạy 1 video."""
+
+
+
 def _build_launch_args(headless):
     """
     Cờ Chromium. `headless=True` ở đây nghĩa là CHẠY ẨN kiểu 'new headless'
@@ -353,52 +358,148 @@ def _dismiss_overlays(page, log):
             pass
 
 
-# Popup QUẢNG CÁO của vmake (ant-design modal, vd banner "Halloween" chỉ có ảnh + nút
-# "Upgrade") tự bật lên giữa chừng và CHE cả trang -> mọi cú bấm Download/xoá card bị
-# chặn ("ant-modal-wrap … intercepts pointer events") -> 0 đoạn tải về được.
-_JS_VISIBLE_MODALS = """() => [...document.querySelectorAll('.ant-modal-wrap')]
-  .filter(w => w.offsetParent !== null || getComputedStyle(w).display !== 'none')
-  .filter(w => { const r = w.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
-  .length"""
-_JS_HIDE_MODALS = """() => {
-  for (const w of document.querySelectorAll('.ant-modal-wrap')) {
-    const root = w.closest('.ant-modal-root') || w;
-    root.style.setProperty('display', 'none', 'important');
+# Popup QUẢNG CÁO / MỜI MUA GÓI của vmake tự bật lên giữa chừng và CHE cả trang ->
+# mọi cú bấm Download/xoá card bị chặn ("… intercepts pointer events") -> 0 đoạn tải
+# về được. Đã gặp: ant-modal (banner Halloween/Black Friday) và popup bảng giá
+# "Plus / Pro / Max – Subscribe Now" (12/2026). Nhận diện theo ĐẶC ĐIỂM chứ không
+# theo tên class (vmake đổi giao diện liên tục):
+#   - ant-modal đang hiện: luôn coi là popup che (như trước);
+#   - khung modal/dialog/popup khác: phải NỔI (position fixed), to (>=30% màn hình),
+#     đang nằm TRÊN CÙNG ở giữa khung, và có chữ kiểu bán hàng (subscribe, upgrade,
+#     $9.99, /mo, offer…) -> KHÔNG đụng hộp thoại chức năng (vd xác nhận xoá).
+# Đánh dấu bằng data-tnt-promo để Python bấm nút × / ẩn đúng cái đó.
+_JS_MARK_PROMO_MODALS = r"""() => {
+  const vw = innerWidth, vh = innerHeight;
+  const RX = /subscribe|upgrade|pricing|\bplans?\b|\boffer\b|discount|\bsale\b|trial|credits|\/\s?mo\b|\$\s?\d/i;
+  const vis = e => { const s = getComputedStyle(e);
+    return s.display !== 'none' && s.visibility !== 'hidden' && +s.opacity !== 0; };
+  document.querySelectorAll('[data-tnt-promo]').forEach(e => e.removeAttribute('data-tnt-promo'));
+  document.querySelectorAll('[data-tnt-promo-root]').forEach(e => e.removeAttribute('data-tnt-promo-root'));
+  const SEL = '.ant-modal-wrap, [role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="dialog" i], [class*="popup" i]';
+  const out = [], roots = new Set();
+  for (const el of document.querySelectorAll(SEL)) {
+    if (el.closest('header, nav') || !vis(el)) continue;
+    // Khung CHỨA card/ô upload = bố cục trang chính, không phải popup.
+    if (!el.closest('.ant-modal-wrap') &&
+        (el.closest('div[class*="task-card--"]') ||
+         el.querySelector('div[class*="task-card--"], input[type="file"]'))) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < vw * 0.3 || r.height < vh * 0.3) continue;
+    let root = null;
+    for (let f = el; f && f !== document.body; f = f.parentElement)
+      if (getComputedStyle(f).position === 'fixed') root = f;   // tổ tiên fixed NGOÀI CÙNG
+    if (!root || roots.has(root)) continue;
+    const ant = !!el.closest('.ant-modal-wrap');
+    if (!ant) {
+      const txt = (el.innerText || '').replace(/\s+/g, ' ');
+      if (!RX.test(txt)) continue;
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (!top || !root.contains(top)) continue;               // bị cái khác đè -> không phải popup nổi
+      // Tìm khung hộp NHỎ NHẤT còn >=30% màn hình bên trong (để dò nút × ở góc).
+      let box = el;
+      for (const c of el.querySelectorAll(SEL)) {
+        const cr = c.getBoundingClientRect();
+        if (cr.width >= vw * 0.3 && cr.height >= vh * 0.3 && cr.width * cr.height <
+            box.getBoundingClientRect().width * box.getBoundingClientRect().height) box = c;
+      }
+      el.setAttribute('data-tnt-promo', 'box');
+      box.setAttribute('data-tnt-promo', 'box');
+    }
+    roots.add(root);
+    // Giữ app an toàn: chỉ ẩn cả root khi nó KHÔNG chứa card/ô upload của trang chính.
+    const safe = !root.querySelector('div[class*="task-card--"], input[type="file"]');
+    root.setAttribute('data-tnt-promo-root', safe ? 'safe' : 'unsafe');
+    out.push({ant, text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60)});
+  }
+  return out;
+}"""
+
+# Toạ độ nút × của popup đã đánh dấu: ưu tiên phần tử có class/aria "close"; không có
+# thì nút CHỈ CÓ ICON (không chữ, nhỏ) nằm ở GÓC TRÊN-PHẢI của khung hộp.
+_JS_PROMO_CLOSE_POINTS = r"""() => {
+  const pts = [];
+  const vis = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+    return r.width > 4 && r.height > 4 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const center = e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  for (const root of document.querySelectorAll('[data-tnt-promo-root]')) {
+    let best = [...root.querySelectorAll('.ant-modal-close, [class*="close" i], [aria-label*="close" i]')]
+      .filter(e => vis(e) && e.getBoundingClientRect().width <= 80 && !(e.innerText || '').trim().match(/\w{3,}/));
+    if (!best.length) {
+      const boxes = [...root.querySelectorAll('[data-tnt-promo="box"]')];
+      if (root.matches('[data-tnt-promo="box"]')) boxes.push(root);
+      for (const b of boxes) {
+        const br = b.getBoundingClientRect();
+        const icons = [...b.querySelectorAll('button, [role="button"], svg, span, div, i')].filter(e => {
+          if (!vis(e)) return false;
+          const r = e.getBoundingClientRect();
+          if (r.width > 64 || r.height > 64) return false;
+          const t = (e.innerText || '').trim();
+          if (t && !/^[×✕✖xX]$/.test(t)) return false;
+          const [cx, cy] = center(e);
+          return br.right - cx < 120 && cy - br.top < 120 && cx > br.left + br.width / 2;
+        });
+        // góc trên-phải nhất
+        icons.sort((a, c) => (center(c)[0] - center(c)[1]) - (center(a)[0] - center(a)[1]));
+        if (icons.length) { best = [icons[0]]; break; }
+      }
+    }
+    if (best.length) pts.push(center(best[0]));
+  }
+  return pts;
+}"""
+
+_JS_HIDE_PROMO_MODALS = r"""() => {
+  for (const root of document.querySelectorAll('[data-tnt-promo-root]')) {
+    const ant = root.closest('.ant-modal-root') || root.querySelector('.ant-modal-wrap');
+    if (ant) {
+      (root.closest('.ant-modal-root') || root).style.setProperty('display', 'none', 'important');
+      continue;
+    }
+    if (root.getAttribute('data-tnt-promo-root') === 'safe')
+      root.style.setProperty('display', 'none', 'important');
+    else
+      root.querySelectorAll('[data-tnt-promo]').forEach(
+        e => e.style.setProperty('display', 'none', 'important'));
   }
   for (const m of document.querySelectorAll('.ant-modal-mask'))
     m.style.setProperty('display', 'none', 'important');
 }"""
 
 
+def _promo_modals(page):
+    try:
+        return page.evaluate(_JS_MARK_PROMO_MODALS) or []
+    except Exception:
+        return []
+
+
 def _close_blocking_modals(page, log):
     """
-    Đóng mọi popup ant-modal đang che trang: bấm nút × -> Esc -> cùng lắm ẨN bằng JS.
-    Chỉ gọi GIỮA các thao tác (không gọi lúc đang xoá card) để khỏi đóng nhầm hộp
-    xác nhận. Trả về True nếu đã đóng được ít nhất 1 popup.
+    Đóng mọi popup quảng cáo/mời mua gói đang che trang: bấm nút × -> Esc -> cùng
+    lắm ẨN bằng JS. Chỉ gọi GIỮA các thao tác (không gọi lúc đang xoá card) để khỏi
+    đóng nhầm hộp xác nhận. Trả về True nếu đã đóng được ít nhất 1 popup.
     """
-    try:
-        if not page.evaluate(_JS_VISIBLE_MODALS):
-            return False
-    except Exception:
+    found = _promo_modals(page)
+    if not found:
         return False
-    try:
-        txt = " ".join((page.locator(".ant-modal-wrap").first.inner_text() or "").split())
-    except Exception:
-        txt = ""
+    txt = found[0].get("text") or ""
     for how in ("x", "esc", "js"):
         try:
             if how == "x":
-                btn = page.locator(".ant-modal-wrap .ant-modal-close").first
-                if btn.count() == 0:
+                pts = page.evaluate(_JS_PROMO_CLOSE_POINTS) or []
+                if not pts:
                     continue
-                btn.click(timeout=1500)
+                for x, y in pts:
+                    page.mouse.click(x, y)
+                    page.wait_for_timeout(150)
             elif how == "esc":
                 page.keyboard.press("Escape")
             else:
-                page.evaluate(_JS_HIDE_MODALS)
-            page.wait_for_timeout(300)
-            if not page.evaluate(_JS_VISIBLE_MODALS):
-                log(f"  Đã đóng popup che trang của vmake{f' (“{txt[:60]}”)' if txt else ''}.")
+                page.evaluate(_JS_HIDE_PROMO_MODALS)
+            page.wait_for_timeout(400)
+            if not _promo_modals(page):
+                log(f"  Đã đóng popup che trang của vmake{f' (“{txt}”)' if txt else ''}"
+                    f"{' [ẩn bằng JS]' if how == 'js' else ''}.")
                 return True
         except Exception:
             continue
@@ -1156,40 +1257,101 @@ def _find_apply_button(page, card):
     return None
 
 
+def _card_has_apply(card):
+    """Card còn nút Apply đang hiện = CHƯA bắt đầu xử lý."""
+    try:
+        ap = card.get_by_role("button", name=re.compile(r"\bApply\b", re.I))
+        if ap.count() == 0:
+            ap = card.get_by_text(re.compile(r"^\s*Apply\s*$", re.I))
+        return any(_is_visible(ap.nth(i)) for i in range(ap.count()))
+    except Exception:
+        return False
+
+
+def _card_is_processing(card):
+    try:
+        t = card.inner_text() or ""
+    except Exception:
+        return False
+    return bool(re.search(r"process|\d{1,3}\s*%", t, re.I)) and not _card_has_apply(card)
+
+
+def _confirm_started(page, card, btn, log, max_clicks=3):
+    """
+    Sau khi bấm Apply: chờ card CHẠY THẬT (nút Apply biến mất). vmake (12/2026) bật
+    popup mời mua gói lúc bấm Apply -> đóng popup rồi bấm Apply LẠI (giống người
+    dùng làm tay: tắt popup 1 lần là chạy). Trả về:
+      "applied" — card đã chạy;  "blocked" — bấm mấy lần popup vẫn bật, card không
+      chạy (vmake giới hạn số video song song / hết lượt);  "unknown" — không rõ.
+    """
+    clicks, popups = 1, 0
+    for _ in range(24):                     # ~12s
+        page.wait_for_timeout(500)
+        if _close_blocking_modals(page, log):
+            popups += 1
+            page.wait_for_timeout(500)
+        if not _card_has_apply(card):
+            return "applied"
+        if popups and clicks < max_clicks:
+            try:
+                b = _find_apply_button(page, card) or btn
+                _click_through(page, b, log)
+                clicks += 1
+                log(f"  Đã tắt popup — bấm lại Apply (lần {clicks}).")
+            except Exception:
+                pass
+    if popups >= 2 or (popups and clicks >= max_clicks):
+        return "blocked"
+    return "unknown"
+
+
 def _apply_type_in_card(page, card, removal_type, log):
     """
-    Loại ≠ Smart: chọn thẻ loại TRONG card rồi bấm 'Apply' để BẮT ĐẦU xử lý.
-    Trả về True nếu đã bấm được Apply.
+    Chọn thẻ loại TRONG card rồi bấm 'Apply' để BẮT ĐẦU xử lý. Trả về:
+      "applied" / "started" (card tự chạy, không cần Apply) — OK;
+      "blocked" — vmake bật popup mời mua gói mỗi lần Apply, card không chạy;
+      False — không bấm được Apply.
+
+    Từ 12/2026 loại Smart cũng PHẢI bấm Apply (trước đây vmake tự chạy ngay khi up).
+    Khớp NGUYÊN tên loại (anchored) để 'Smart' không dính 'Smart pro' (trả phí).
 
     Nút 'Apply' render SAU khi chọn loại và đôi khi TRỄ (nhất là lúc chạy nhiều
     card song song, ~4.8s như cũ là không đủ -> card nằm im tới timeout). Vì vậy
     chờ RỘNG TAY (~24s) và CHỌN LẠI loại 1 lần ở giữa (phòng cú click loại đầu
     không ăn nên Apply không hiện).
     """
+    is_smart = str(removal_type).strip().lower() == "smart"
+
     def _select_type():
         pat = re.compile(rf"^\s*{re.escape(removal_type)}\s*$", re.I)
         try:
             t = card.get_by_text(pat).first
             t.wait_for(state="visible", timeout=8000)
-            t.click(timeout=4000)
+            _click_through(page, t, log)
             log(f"  Chọn loại '{removal_type}' trong card.")
             return True
         except Exception:
             log(f"  (Không thấy thẻ '{removal_type}' trong card — bỏ qua)")
             return False
 
+    _close_blocking_modals(page, log)
     _select_type()
     page.wait_for_timeout(500)
     reselected = False
     for i in range(30):                     # 30 * 0.8s ≈ 24s
+        _close_blocking_modals(page, log)
         btn = _find_apply_button(page, card)
         if btn is not None:
             try:
-                btn.click(timeout=4000)
+                _click_through(page, btn, log)
                 log("  Đã bấm Apply.")
-                return True
             except Exception:
-                pass
+                btn = None
+            if btn is not None:
+                st = _confirm_started(page, card, btn, log)
+                return "applied" if st == "unknown" else st
+        if is_smart and _card_is_processing(card):
+            return "started"                # vmake kiểu cũ: Smart tự chạy, không có Apply
         if i == 12 and not reselected:      # ~10s vẫn chưa thấy -> chọn lại loại
             reselected = True
             _select_type()
@@ -1344,6 +1506,16 @@ def _dismiss_login_wall(page, log):
             continue
 
 
+def _try_download(page, btn, log, timeout_ms):
+    """Bấm nút tải, chờ file. Trả về (download, None) hoặc (None, lỗi)."""
+    try:
+        with page.expect_download(timeout=timeout_ms) as dl:
+            _click_through(page, btn, log)
+        return dl.value, None
+    except Exception as e:
+        return None, e
+
+
 def _download_card(page, card, dst, log, timeout_ms=45000):
     """
     Tải bản preview của ĐÚNG card này về dst. Trả về tên file gốc vmake gợi ý.
@@ -1357,10 +1529,12 @@ def _download_card(page, card, dst, log, timeout_ms=45000):
         raise RuntimeError("card chưa có nút Download preview")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     _close_blocking_modals(page, log)
-    try:
-        with page.expect_download(timeout=timeout_ms) as dl:
-            _click_through(page, btn, log)
-    except Exception:
+    download, err = _try_download(page, btn, log, timeout_ms)
+    if download is None and _close_blocking_modals(page, log):
+        # Popup mời mua gói bật lên ĐÚNG lúc bấm -> đã đóng, thử tải lại 1 lần.
+        # KHÔNG coi ngay là "vmake chặn, cần đăng nhập" (popup có chữ Subscribe/Upgrade).
+        download, err = _try_download(page, btn, log, timeout_ms)
+    if download is None:
         wall = _login_wall_text(page)
         if wall:
             _dismiss_login_wall(page, log)
@@ -1371,8 +1545,7 @@ def _download_card(page, card, dst, log, timeout_ms=45000):
                 "đoạn còn thiếu."
             )
         _save_debug(page, os.path.basename(dst), log)
-        raise
-    download = dl.value
+        raise err
     download.save_as(dst)
     try:
         return download.suggested_filename or ""
@@ -1523,8 +1696,8 @@ def _run_batch(page, pending, removal_type, batch_size,
     Vì đối chiếu theo TÊN nên ghép nối không sai thứ tự. Trả về số đoạn xong.
     """
     import random
-    is_smart = str(removal_type).strip().lower() == "smart"
     MAX_ATTEMPTS = 3
+    cap = batch_size   # số video chạy song song; tự GIẢM nếu vmake chặn (popup khi Apply)
     attempts = {}
     in_flight = {}   # name -> {"src","dst","t0"}
     failed = []      # đoạn lỗi quá số lần -> BỎ QUA (không dừng cả mẻ)
@@ -1534,7 +1707,7 @@ def _run_batch(page, pending, removal_type, batch_size,
     while (pending or in_flight) and not should_stop():
         _close_blocking_modals(page, log)   # popup quảng cáo bật giữa chừng che cả trang
         # 1) Up bù cho đủ batch_size.
-        while len(in_flight) < batch_size and pending and not should_stop():
+        while len(in_flight) < cap and pending and not should_stop():
             src, dst = pending.pop(0)
             name = os.path.basename(src)
             try:
@@ -1557,16 +1730,38 @@ def _run_batch(page, pending, removal_type, batch_size,
                 # card thừa gây quá tải. Nếu card không chạy được sẽ được nhánh
                 # "quá lâu" xoá + xử lý lại SẠCH (không chồng card).
                 in_flight[name] = {"src": src, "dst": dst, "t0": time.time()}
-                log(f"  [+] Up '{name}' — đang xử lý {len(in_flight)}/{batch_size}")
-                if not is_smart:
-                    # Loại ≠ Smart: PHẢI chờ card render XONG control rồi mới chọn loại
+                log(f"  [+] Up '{name}' — đang xử lý {len(in_flight)}/{cap}")
+                if True:   # MỌI loại (kể cả Smart, từ 12/2026) đều phải chọn loại + Apply
+                    # PHẢI chờ card render XONG control rồi mới chọn loại
                     # + Apply. Dấu hiệu card đã render xong = nhãn TÊN hiện (cùng lúc
                     # với thẻ loại + nút Apply). BỎ bước chờ này (tối ưu tốc độ trước
                     # đây) khiến apply chạy khi card CHƯA có thẻ Subtitle/Apply ->
                     # "Không thấy thẻ Subtitle" -> hỏng cả mẻ. Giữ lại _wait_task_card.
                     card = _wait_task_card(page, name, timeout=90)
                     if card is not None:
-                        if not _apply_type_in_card(page, card, removal_type, log):
+                        st = _apply_type_in_card(page, card, removal_type, log)
+                        if st == "blocked":
+                            # vmake bật popup mời mua gói mỗi lần Apply -> thường do
+                            # chạy SONG SONG quá số video tài khoản free cho phép.
+                            c = _leaf_card_by_name(page, name) or card
+                            try:
+                                _delete_card(page, c, log, name=name)
+                            except Exception:
+                                pass
+                            del in_flight[name]
+                            pending.insert(0, (src, dst))   # không tính là 1 lần lỗi
+                            if not in_flight:
+                                raise VmakeBlocked(
+                                    "vmake cứ hiện popup mời mua gói mỗi lần bấm Apply, kể cả "
+                                    "khi chỉ chạy 1 video — có thể tài khoản đã HẾT LƯỢT FREE "
+                                    "hôm nay. Thử lại sau, hoặc đăng nhập tài khoản khác. Các "
+                                    "đoạn đã tải xong được giữ, lần sau chỉ chạy tiếp đoạn thiếu."
+                                )
+                            cap = len(in_flight)
+                            log(f"  vmake chặn chạy thêm video song song (popup mua gói khi Apply) "
+                                f"— giảm còn {cap} video cùng lúc, '{name}' chờ chạy sau.")
+                            break
+                        if not st:
                             # KHÔNG bấm được Apply -> card sẽ NẰM IM tới hết timeout
                             # (lãng phí vài phút). Card chưa chạy nên XOÁ + xử lý lại
                             # NGAY cho nhanh, thay vì chờ nhánh "quá lâu".
@@ -1586,6 +1781,8 @@ def _run_batch(page, pending, removal_type, batch_size,
                             break
                     else:
                         log(f"  (chưa thấy nhãn '{name}' để chọn loại — chờ xử lý, làm lại nếu quá lâu)")
+            except LoginRequired:
+                raise
             except Exception as e:
                 if name in in_flight:
                     # Card ĐÃ lên & đang track; lỗi chỉ ở bước chọn loại/Apply. TUYỆT
